@@ -9,6 +9,7 @@
 ## Структура
 
 ```
+00-timeline-gym/           # ⏱ Тренажёр порядка событий — начните здесь, если путаетесь в шагах
 01-lost-update/            # Гонка Read-Modify-Write в БД
 02-out-of-order-network/   # Ответы приходят не в том порядке
 03-idempotency/            # Double submit, повторные списания
