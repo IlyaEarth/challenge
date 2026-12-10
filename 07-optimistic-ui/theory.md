@@ -30,6 +30,37 @@
 
 ## Часть 2. Три способа сломаться (с таймлайнами)
 
+Вот компонент, в котором собраны **все три поломки разом** — дальше разбираем по очереди:
+
+```jsx
+function LikeButton({ postId, initialLiked, initialCount }) {
+  const [liked, setLiked] = useState(initialLiked);
+  const [count, setCount] = useState(initialCount);
+
+  // «живой счётчик»: сервер присылает чужие лайки по websocket
+  useEffect(() => {
+    ws.onmessage = (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.postId === postId) setCount(msg.count);   // чужой лайк прилетел
+    };
+  }, []);
+
+  async function onClick() {
+    const snapshot = { liked, count };                  // ☠️ 1. снапшот ВСЕГО
+    setLiked(!liked);
+    setCount(count + (liked ? -1 : 1));                 // ☠️ 3. клиентская арифметика
+    try {
+      await api.toggleLike(postId);                     // ☠️ 2. дельта-мутация «toggle»
+    } catch {
+      setLiked(snapshot.liked);                         // ☠️ 1. откат к прошлому
+      setCount(snapshot.count);                         //    стирает чужие лайки!
+    }
+  }
+
+  return <button onClick={onClick}>❤️ {count}</button>;
+}
+```
+
 ### Поломка 1. Откат стирает чужие изменения
 
 ```
@@ -144,6 +175,91 @@ PUT /cart  { quantity: 5 }    ← сколько ни повтори — буд�
 ```
 
 Ограничение: при параллельных мутациях **одной** сущности откат по снапшоту может перезаписать более свежее — поэтому части 3 и 5 (абсолютные мутации + сериализация по сущности) обязательны, а не опциональны.
+
+## Часть 7. Код целиком: исправленный лайк и степпер корзины
+
+### Лайк: абсолютная мутация + точечный откат + reconcile
+
+```jsx
+function LikeButton({ postId }) {
+  const qc = useQueryClient();
+
+  const mutation = useMutation({
+    mutationFn: (liked) => api.put(`/posts/${postId}/like`, { liked }), // ★ абсолютная
+
+    onMutate: async (liked) => {
+      await qc.cancelQueries({ queryKey: ['post', postId] });
+      const prev = qc.getQueryData(['post', postId]);        // снапшот ОДНОГО поста
+      qc.setQueryData(['post', postId], (old) => ({          // оптимистично
+        ...old, liked, count: old.count + (liked ? 1 : -1),
+      }));
+      return { prev };                                        // → context
+    },
+
+    onError: (_e, _vars, context) => {
+      qc.setQueryData(['post', postId], context.prev);        // откат ТОЛЬКО этого поста
+    },
+
+    onSuccess: (serverPost) => {
+      qc.setQueryData(['post', postId], serverPost);          // reconcile: сервер — истина
+    },
+
+    onSettled: () => qc.invalidateQueries({ queryKey: ['post', postId] }),
+  });
+
+  const post = qc.getQueryData(['post', postId]);
+  return (
+    <button
+      disabled={mutation.isPending}              // сериализация: один полёт на пост
+      onClick={() => mutation.mutate(!post.liked)}  // «set liked=X», не toggle
+    >
+      ❤️ {post.count}
+    </button>
+  );
+}
+```
+
+Отличия от багованной версии: мутация `put {liked}` (идемпотентна — ретраи безопасны), снапшот — один пост, а не весь стейт, ответ сервера применяем целиком, кнопка блокируется на время мутации.
+
+### Корзина: последнее намерение вместо отката
+
+```jsx
+function QuantityStepper({ item }) {
+  const [qty, setQty] = useState(item.quantity);
+  const lastIntent = useRef(item.quantity);   // ★ последнее намерение пользователя
+  const lastReqId = useRef(0);                // guard: чей ответ актуален (тема 02)
+
+  const save = useMemo(() => debounce(async (value) => {
+    const reqId = ++lastReqId.current;
+    try {
+      const res = await api.put(`/cart/items/${item.id}`, { quantity: value });
+      if (reqId !== lastReqId.current) return;   // устаревший ответ — игнор
+      setQty(res.quantity);                       // reconcile: сервер урезал — показываем
+    } catch {
+      // ★ сбой доставки ≠ отмена намерения:
+      // доводим АКТУАЛЬНОЕ значение, а не возвращаемся к прошлому
+      if (value === lastIntent.current) save(value);
+    }
+  }, 500), [item.id]);
+
+  function change(delta) {
+    const next = qty + delta;
+    setQty(next);                // мгновенно в UI
+    lastIntent.current = next;   // запомнили намерение
+    save(next);                  // доставим (debounce)
+  }
+
+  return (
+    <>
+      <button onClick={() => change(-1)}>−</button>
+      {qty}
+      <button onClick={() => change(1)}>+</button>
+    </>
+  );
+}
+```
+
+Ключевые строчки: `lastIntent` — целевое состояние; при ошибке ретраим его, а не откатываемся; ответ сервера — истина (он мог урезать quantity по остатку — покажем «в наличии только 3»).
 
 ## Итог одной картинкой
 

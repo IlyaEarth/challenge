@@ -139,6 +139,118 @@ key:        «ТОТ ЛИ ЭТО элемент, что в прошлом рен
 и становятся распределённой гонкой (тема 07, задача 08)
 ```
 
+## Часть 5. Код целиком: баг и фиксы
+
+### Баг: счётчик на интервале (stale closure)
+
+```jsx
+function Counter() {
+  const [count, setCount] = useState(0);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      setCount(count + 1);   // ☠️ count навсегда 0 — фото первого рендера
+    }, 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  return <p>{count}</p>;       // покажет 1 и замрёт
+}
+```
+
+### Фикс 1: функциональное обновление
+
+```jsx
+useEffect(() => {
+  const id = setInterval(() => {
+    setCount(c => c + 1);    // ✅ «прибавь к актуальному в момент применения»
+  }, 1000);
+  return () => clearInterval(id);
+}, []);
+```
+
+### Фикс 2: ref-зеркало (когда нужно ЗНАЧЕНИЕ, а не обновление стейта)
+
+```jsx
+function ChatRoom({ roomId }) {
+  const [messages, setMessages] = useState([]);
+  const roomIdRef = useRef(roomId);
+  roomIdRef.current = roomId;                 // свежее зеркало на каждом рендере
+
+  useEffect(() => {
+    ws.onmessage = (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.roomId !== roomIdRef.current) return;  // ✅ читаем зеркало, не фото
+      setMessages(prev => [...prev, msg]);           // и setState — тоже функционально!
+    };
+  }, []);  // подписка одна, а значения всегда свежие
+
+  return <MessageList messages={messages} />;
+}
+```
+
+### Фикс 3: useEffectEvent (React 19.2+)
+
+```jsx
+const tick = useEffectEvent(() => {
+  setCount(count + 1);        // событийный колбэк — видит актуальный рендер
+});
+
+useEffect(() => {
+  const id = setInterval(tick, 1000);
+  return () => clearInterval(id);
+}, []);
+```
+
+### Баг: список с key=index
+
+```jsx
+function TodoList() {
+  const [todos, setTodos] = useState([
+    { id: 1, text: 'купить молоко' },
+    { id: 2, text: 'позвонить маме' },
+  ]);
+
+  return (
+    <ul>
+      {todos.map((todo, i) => (
+        // ☠️ key=index: при удалении первого элемента
+        // введённый текст и чекбоксы «переедут» к соседям
+        <li key={i}>
+          <input defaultValue={todo.text} />   {/* DOM-state привязан к ПОЗИЦИИ */}
+          <button onClick={() => setTodos(todos.filter(t => t.id !== todo.id))}>
+            удалить
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+```
+
+Воспроизведение: введите текст во второй строке, удалите первую — текст «переедет» в первую строку, хотя данные верные.
+
+### Фикс: key из данных
+
+```jsx
+{todos.map(todo => (
+  <li key={todo.id}>   // ✅ идентичность из данных — DOM/state остаются при своих
+    <input defaultValue={todo.text} />
+    <button onClick={() => setTodos(todos.filter(t => t.id !== todo.id))}>
+      удалить
+    </button>
+  </li>
+))}
+```
+
+### Правило на ревью
+
+```jsx
+key={i}  key={index}        // ☠️ если список может меняться (удаление, сортировка, dnd)
+
+key={item.id}               // ✅ стабильная идентичность из данных
+```
+
 ## Итог одной картинкой
 
 ```
